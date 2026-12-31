@@ -40,7 +40,7 @@ def test_resolve_tts_lang() -> None:
 def test_bot_registers_slash_commands() -> None:
     bot = GoogleTTSBot(ffmpeg_path=detect_ffmpeg_path())
     names = {c.name for c in bot.tree.get_commands()}
-    assert {"join", "leave", "setchannel", "tts", "lang", "pause", "resume", "skip", "clear", "status", "help", "serverinfo", "welcome"}.issubset(names)
+    assert {"join", "leave", "setchannel", "tts", "lang", "pause", "resume", "skip", "clear", "status", "help", "serverinfo", "welcome", "automassage"}.issubset(names)
 
 
 def test_format_helpers() -> None:
@@ -184,4 +184,36 @@ async def test_custom_welcome_whitelist_and_anu_bhai_join(tmp_path: Path, monkey
     _, second_text, second_lang = q.get_nowait()
     assert (first_text, first_lang) == ("happy birthday anu bhai", "en")
     assert (second_text, second_lang) == ("Swagat hai Rudra bhai", "en")
+    await tts_bot.close()
+
+
+async def test_auto_message_trigger_dm_and_chat(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    tts_bot = GoogleTTSBot(ffmpeg_path=detect_ffmpeg_path(), xp_db_path=tmp_path / "automsg.db")
+    await tts_bot.xp_db.initialize()
+    await tts_bot.xp_db.set_auto_message(1, "ip", "IP: play.nexasmp.fun", send_dm=True, send_chat=True, created_by=1)
+
+    guild = SimpleNamespace(id=1, name="Test", voice_client=None, text_channels=[], me=None)
+    author = SimpleNamespace(id=42, bot=False, guild=guild, display_name="Rudra", name="rudra", send=AsyncMock())
+
+    # Should not match "vip"
+    msg_vip = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="i am vip", reply=AsyncMock())
+    await tts_bot._handle_auto_messages(msg_vip)
+    assert msg_vip.reply.await_count == 0
+    assert author.send.await_count == 0
+
+    # Should match "server ip?" and send both chat reply & DM
+    msg_ip = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="server ip?", reply=AsyncMock())
+    await tts_bot._handle_auto_messages(msg_ip)
+    msg_ip.reply.assert_awaited_once_with("IP: play.nexasmp.fun", mention_author=False)
+    author.send.assert_awaited_once_with("IP: play.nexasmp.fun")
+
+    # Cooldown prevents immediate duplicate spam
+    msg_ip2 = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="ip", reply=AsyncMock())
+    await tts_bot._handle_auto_messages(msg_ip2)
+    assert msg_ip2.reply.await_count == 0
+
+    assert await tts_bot.xp_db.remove_auto_message(1, "ip") is True
+    assert tts_bot.xp_db.get_cached_auto_messages(1) == []
     await tts_bot.close()

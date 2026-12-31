@@ -166,6 +166,15 @@ class UserProfile:
     created_at: str | None
 
 
+@dataclass(slots=True, frozen=True)
+class AutoMessageRule:
+    guild_id: int
+    trigger_text: str
+    response_text: str
+    send_dm: bool
+    send_chat: bool
+
+
 class XPDatabase:
     """Async SQLite persistence for daily claims, atomic XP updates, and leaderboard periods."""
 
@@ -175,9 +184,11 @@ class XPDatabase:
         self._lock = asyncio.Lock()
         self._duplicate_reply_cooldowns: dict[int, float] = {}
         self._chat_xp_cooldowns: dict[tuple[int, int], float] = {}
+        self._auto_msg_cooldowns: dict[tuple[int, int, str], float] = {}
         self._lb_refresh_timestamps: dict[int, float] = {}
         self._last_rollover_date: str | None = None
         self._welcomed_cache: set[tuple[int, int]] = set()
+        self._auto_messages_cache: dict[int, list[AutoMessageRule]] = {}
 
     async def initialize(self) -> None:
         """Open DB, enable WAL & constraints, and create/migrate tables."""
@@ -267,6 +278,17 @@ class XPDatabase:
                 PRIMARY KEY (guild_id, discord_id)
             );
 
+            CREATE TABLE IF NOT EXISTS auto_messages (
+                guild_id INTEGER NOT NULL,
+                trigger_text TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                send_dm INTEGER NOT NULL DEFAULT 1,
+                send_chat INTEGER NOT NULL DEFAULT 1,
+                created_by INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, trigger_text)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_daily_claims_date ON daily_claims(claim_date);
             CREATE INDEX IF NOT EXISTS idx_daily_claims_user_date ON daily_claims(discord_id, claim_date);
             CREATE INDEX IF NOT EXISTS idx_xp_tx_user ON xp_transactions(discord_id);
@@ -309,6 +331,19 @@ class XPDatabase:
         await self._conn.commit()
         cur = await self._conn.execute("SELECT guild_id, discord_id FROM welcomed_users")
         self._welcomed_cache = {(int(r["guild_id"]), int(r["discord_id"])) for r in await cur.fetchall()}
+        am_cur = await self._conn.execute(
+            "SELECT guild_id, trigger_text, response_text, send_dm, send_chat FROM auto_messages ORDER BY trigger_text ASC"
+        )
+        self._auto_messages_cache = {}
+        for r in await am_cur.fetchall():
+            rule = AutoMessageRule(
+                guild_id=int(r["guild_id"]),
+                trigger_text=str(r["trigger_text"]),
+                response_text=str(r["response_text"]),
+                send_dm=bool(r["send_dm"]),
+                send_chat=bool(r["send_chat"]),
+            )
+            self._auto_messages_cache.setdefault(rule.guild_id, []).append(rule)
         await self.rollover_periods_if_needed()
         logger.info("XP database initialized at %s", self._db_path)
 
@@ -630,6 +665,75 @@ class XPDatabase:
         )
         await conn.commit()
         return cur.rowcount > 0
+
+    def get_cached_auto_messages(self, guild_id: int) -> list[AutoMessageRule]:
+        return list(self._auto_messages_cache.get(guild_id, ()))
+
+    def can_trigger_auto_message(
+        self, guild_id: int, discord_id: int, trigger_text: str, cooldown_seconds: float = 15.0
+    ) -> bool:
+        key = (guild_id, discord_id, trigger_text)
+        now = time.monotonic()
+        last = self._auto_msg_cooldowns.get(key)
+        if last is not None and (now - last) < cooldown_seconds:
+            return False
+        self._auto_msg_cooldowns[key] = now
+        return True
+
+    async def set_auto_message(
+        self,
+        guild_id: int,
+        trigger_text: str,
+        response_text: str,
+        *,
+        send_dm: bool = True,
+        send_chat: bool = True,
+        created_by: int = 0,
+    ) -> AutoMessageRule:
+        conn = self._require_conn()
+        norm_trigger = " ".join(trigger_text.strip().lower().split())
+        now_iso = datetime.now(IST).isoformat()
+        await conn.execute(
+            """
+            INSERT INTO auto_messages (guild_id, trigger_text, response_text, send_dm, send_chat, created_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, trigger_text) DO UPDATE SET
+                response_text = excluded.response_text,
+                send_dm = excluded.send_dm,
+                send_chat = excluded.send_chat,
+                created_by = excluded.created_by,
+                updated_at = excluded.updated_at;
+            """,
+            (guild_id, norm_trigger, response_text, int(send_dm), int(send_chat), created_by, now_iso),
+        )
+        await conn.commit()
+        rule = AutoMessageRule(
+            guild_id=guild_id,
+            trigger_text=norm_trigger,
+            response_text=response_text,
+            send_dm=send_dm,
+            send_chat=send_chat,
+        )
+        rules = [r for r in self._auto_messages_cache.get(guild_id, []) if r.trigger_text != norm_trigger]
+        rules.append(rule)
+        rules.sort(key=lambda r: r.trigger_text)
+        self._auto_messages_cache[guild_id] = rules
+        return rule
+
+    async def remove_auto_message(self, guild_id: int, trigger_text: str) -> bool:
+        conn = self._require_conn()
+        norm_trigger = " ".join(trigger_text.strip().lower().split())
+        cur = await conn.execute(
+            "DELETE FROM auto_messages WHERE guild_id = ? AND trigger_text = ?;",
+            (guild_id, norm_trigger),
+        )
+        await conn.commit()
+        if cur.rowcount > 0:
+            self._auto_messages_cache[guild_id] = [
+                r for r in self._auto_messages_cache.get(guild_id, []) if r.trigger_text != norm_trigger
+            ]
+            return True
+        return False
 
     async def list_welcome_whitelist(self, guild_id: int) -> list[int]:
         conn = self._require_conn()

@@ -536,7 +536,8 @@ class GoogleTTSBot(commands.Bot):
                 value=(
                     "`/setup` — Auto-creates the 7 rank roles (`🥉 Bronze` → `🌟 Legend`), "
                     "`🏆・leaderboard`, and `📢・level-up` channels *(Admin only)*\n"
-                    "`/desetup` — Removes the 7 rank roles & setup channels (keeps XP history) *(Admin only)*"
+                    "`/desetup` — Removes the 7 rank roles & setup channels (keeps XP history) *(Admin only)*\n"
+                    "`/automassage add|remove|list` — Auto-reply in DM & chat when a trigger word like `ip` is sent *(Admin only)*"
                 ),
                 inline=False,
             )
@@ -884,6 +885,107 @@ class GoogleTTSBot(commands.Bot):
 
         self.tree.add_command(welcome_group)
 
+        automassage_group = app_commands.Group(
+            name="automassage",
+            description="Configure automatic DM & chat replies for trigger words like 'ip'.",
+            guild_only=True,
+            default_permissions=discord.Permissions(administrator=True),
+        )
+
+        @automassage_group.command(name="add", description="Add or update an auto-message trigger.")
+        @app_commands.describe(
+            trigger="Word or phrase to detect (e.g. ip).",
+            response="Message to send automatically (e.g. Server IP: play.nexasmp.fun).",
+            send_dm="Send the response in the user's DM (default: True).",
+            send_chat="Send the response in the chat channel (default: True).",
+        )
+        @app_commands.checks.has_permissions(administrator=True)
+        async def automassage_add_cmd(
+            interaction: discord.Interaction,
+            trigger: str,
+            response: str,
+            send_dm: bool = True,
+            send_chat: bool = True,
+        ) -> None:
+            assert interaction.guild is not None
+            norm_trigger = " ".join(trigger.strip().lower().split())
+            resp_text = response.strip()
+            if not norm_trigger or len(norm_trigger) > 50:
+                await interaction.response.send_message(
+                    "❌ Trigger 1–50 characters ka hona chahiye.", ephemeral=True
+                )
+                return
+            if not resp_text or len(resp_text) > 1500:
+                await interaction.response.send_message(
+                    "❌ Response 1–1500 characters ka hona chahiye.", ephemeral=True
+                )
+                return
+            if not send_dm and not send_chat:
+                await interaction.response.send_message(
+                    "❌ Kam se kam ek option (`send_dm` ya `send_chat`) True rakho.",
+                    ephemeral=True,
+                )
+                return
+
+            rule = await self.xp_db.set_auto_message(
+                interaction.guild.id,
+                norm_trigger,
+                resp_text,
+                send_dm=send_dm,
+                send_chat=send_chat,
+                created_by=interaction.user.id,
+            )
+            where = " + ".join(
+                label for flag, label in ((rule.send_dm, "DM"), (rule.send_chat, "Chat")) if flag
+            )
+            await interaction.response.send_message(
+                f"✅ Auto-message saved for **`{rule.trigger_text}`** ({where}):\n> {rule.response_text}"
+            )
+
+        @automassage_group.command(name="remove", description="Remove an auto-message trigger.")
+        @app_commands.describe(trigger="Trigger word/phrase to remove.")
+        @app_commands.checks.has_permissions(administrator=True)
+        async def automassage_remove_cmd(
+            interaction: discord.Interaction,
+            trigger: str,
+        ) -> None:
+            assert interaction.guild is not None
+            removed = await self.xp_db.remove_auto_message(interaction.guild.id, trigger)
+            if removed:
+                await interaction.response.send_message(
+                    f"🗑️ Auto-message **`{' '.join(trigger.strip().lower().split())}`** remove kar diya."
+                )
+            else:
+                await interaction.response.send_message(
+                    f"ℹ️ Trigger **`{trigger.strip()}`** is server me set nahi hai.",
+                    ephemeral=True,
+                )
+
+        @automassage_group.command(name="list", description="List all auto-message triggers in this server.")
+        @app_commands.checks.has_permissions(administrator=True)
+        async def automassage_list_cmd(interaction: discord.Interaction) -> None:
+            assert interaction.guild is not None
+            rules = self.xp_db.get_cached_auto_messages(interaction.guild.id)
+            if not rules:
+                await interaction.response.send_message(
+                    "ℹ️ Abhi koi auto-message set nahi hai. `/automassage add` se add karo.",
+                    ephemeral=True,
+                )
+                return
+            lines = []
+            for r in rules[:20]:
+                where = "+".join(
+                    label for flag, label in ((r.send_dm, "DM"), (r.send_chat, "Chat")) if flag
+                )
+                preview = r.response_text if len(r.response_text) <= 80 else f"{r.response_text[:77]}..."
+                lines.append(f"• **`{r.trigger_text}`** ({where}) → {preview}")
+            await interaction.response.send_message(
+                "**Auto-Messages List**\n" + "\n".join(lines),
+                ephemeral=True,
+            )
+
+        self.tree.add_command(automassage_group)
+
     async def setup_hook(self) -> None:
         await self.xp_db.initialize()
         await ensure_rank_config_schema(self.xp_db)
@@ -1105,6 +1207,33 @@ class GoogleTTSBot(commands.Bot):
             except (discord.Forbidden, discord.HTTPException):
                 pass
 
+    async def _handle_auto_messages(self, message: discord.Message) -> None:
+        assert message.guild is not None
+        if self.xp_db._conn is None:
+            return
+        content = (message.content or "").strip()
+        if not content or (not content.startswith("..") and _COMMAND_PREFIX_RE.match(content)):
+            return
+        rules = self.xp_db.get_cached_auto_messages(message.guild.id)
+        if not rules:
+            return
+        for rule in rules:
+            if not re.search(rf"(?<!\w){re.escape(rule.trigger_text)}(?!\w)", content, re.IGNORECASE):
+                continue
+            if not self.xp_db.can_trigger_auto_message(message.guild.id, message.author.id, rule.trigger_text):
+                return
+            if rule.send_chat:
+                try:
+                    await message.reply(rule.response_text, mention_author=False)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            if rule.send_dm:
+                try:
+                    await message.author.send(rule.response_text)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            return
+
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or message.author.bot or message.webhook_id is not None:
             return
@@ -1114,6 +1243,9 @@ class GoogleTTSBot(commands.Bot):
 
         # Automatic chat XP (any normal message in any channel, anti-spam cooldown).
         await self._award_chat_xp(message)
+
+        # Auto-message triggers (e.g. "ip" -> send configured DM & chat reply).
+        await self._handle_auto_messages(message)
 
         guild = message.guild
         state = self.get_state(guild.id)
