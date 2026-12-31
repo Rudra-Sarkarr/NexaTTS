@@ -329,13 +329,27 @@ class GoogleTTSBot(commands.Bot):
         @app_commands.guild_only()
         async def join_cmd(
             interaction: discord.Interaction,
-            channel: discord.VoiceChannel | discord.StageChannel | None = None,
+            channel: app_commands.AppCommandChannel | None = None,
         ) -> None:
             assert interaction.guild is not None
             assert isinstance(interaction.user, discord.Member)
 
-            target = channel
-            if target is None:
+            target: discord.VoiceChannel | discord.StageChannel | None = None
+            if channel is not None:
+                resolved = interaction.guild.get_channel(channel.id)
+                if resolved is None:
+                    try:
+                        resolved = await interaction.guild.fetch_channel(channel.id)
+                    except discord.HTTPException:
+                        resolved = None
+                if not isinstance(resolved, (discord.VoiceChannel, discord.StageChannel)):
+                    await interaction.response.send_message(
+                        "❌ Valid Voice/Stage channel select karo (aur check karo ki bot ke paas **View Channel** permission ho).",
+                        ephemeral=True,
+                    )
+                    return
+                target = resolved
+            else:
                 vs = interaction.user.voice
                 if vs is None or vs.channel is None:
                     try:
@@ -898,6 +912,8 @@ class GoogleTTSBot(commands.Bot):
             msg = f"❌ Missing required permission(s): **{missing}**."
         elif isinstance(error, app_commands.NoPrivateMessage):
             msg = "This command can only be used inside a Discord server."
+        elif isinstance(error, app_commands.TransformerError):
+            msg = "❌ Could not resolve that channel/option. Make sure the bot has **View Channel** permission."
         else:
             logger.exception("Slash command error: %s", error)
             msg = "An unexpected error occurred while executing that command."
