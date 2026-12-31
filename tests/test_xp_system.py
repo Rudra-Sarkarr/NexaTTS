@@ -258,7 +258,19 @@ async def test_automatic_chat_xp_and_cooldown(tmp_path: Path) -> None:
 
         # Appears automatically on Weekly, Monthly, and All-Time leaderboards
         for period in ("weekly", "monthly", "alltime"):
-            lb = await db.get_leaderboard(period)  # type: ignore[arg-type]
+            lb = await db.get_leaderboard(period, guild_id=1)  # type: ignore[arg-type]
             assert [(e.discord_id, e.xp) for e in lb] == [(777, 5)]
+
+        # Second guild has completely separate XP and leaderboard
+        r_g2 = await db.award_message_xp(777, guild_id=2, xp_amount=10, cooldown_seconds=20.0)
+        assert r_g2.awarded is True and r_g2.total_xp == 10
+        for period in ("weekly", "monthly", "alltime"):
+            lb1 = await db.get_leaderboard(period, guild_id=1)  # type: ignore[arg-type]
+            lb2 = await db.get_leaderboard(period, guild_id=2)  # type: ignore[arg-type]
+            assert [(e.discord_id, e.xp) for e in lb1] == [(777, 5)]
+            assert [(e.discord_id, e.xp) for e in lb2] == [(777, 10)]
+        p1 = await db.get_user_profile(777, guild_id=1)
+        p2 = await db.get_user_profile(777, guild_id=2)
+        assert p1.total_xp == 5 and p2.total_xp == 10
     finally:
         await db.close()

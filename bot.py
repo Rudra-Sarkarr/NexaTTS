@@ -635,7 +635,8 @@ class GoogleTTSBot(commands.Bot):
             user: discord.Member | None = None,
         ) -> None:
             target = user or interaction.user
-            profile = await self.xp_db.get_user_profile(target.id)
+            gid = interaction.guild.id if interaction.guild else 0
+            profile = await self.xp_db.get_user_profile(target.id, guild_id=gid)
             if interaction.guild and isinstance(target, discord.Member) and profile.total_xp > 0:
                 await sync_member_rank_role(
                     interaction.guild,
@@ -655,7 +656,8 @@ class GoogleTTSBot(commands.Bot):
             user: discord.Member | None = None,
         ) -> None:
             target = user or interaction.user
-            profile = await self.xp_db.get_user_profile(target.id)
+            gid = interaction.guild.id if interaction.guild else 0
+            profile = await self.xp_db.get_user_profile(target.id, guild_id=gid)
             if interaction.guild and isinstance(target, discord.Member) and profile.total_xp > 0:
                 await sync_member_rank_role(
                     interaction.guild,
@@ -925,7 +927,7 @@ class GoogleTTSBot(commands.Bot):
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot:
             return
-        profile = await self.xp_db.get_user_profile(member.id)
+        profile = await self.xp_db.get_user_profile(member.id, guild_id=member.guild.id)
         if profile.total_xp <= 0:
             return
         await sync_member_rank_role(

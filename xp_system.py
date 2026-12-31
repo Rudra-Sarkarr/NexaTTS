@@ -195,6 +195,15 @@ class XPDatabase:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS guild_users (
+                guild_id INTEGER NOT NULL,
+                discord_id INTEGER NOT NULL,
+                total_xp INTEGER NOT NULL DEFAULT 0,
+                level INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, discord_id)
+            );
+
             CREATE TABLE IF NOT EXISTS daily_claims (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 discord_id INTEGER NOT NULL,
@@ -274,6 +283,29 @@ class XPDatabase:
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_xp_tx_date ON xp_transactions(xp_date)"
         )
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_xp_tx_guild_date ON xp_transactions(guild_id, xp_date)"
+        )
+        # Backfill per-guild XP table from existing transactions if empty (zero data loss).
+        gu_cnt_cur = await self._conn.execute("SELECT COUNT(*) AS cnt FROM guild_users")
+        if int((await gu_cnt_cur.fetchone())["cnt"]) == 0:
+            tx_cur = await self._conn.execute(
+                """
+                SELECT guild_id, discord_id, SUM(xp_amount) AS total_xp, MIN(created_at) AS created_at
+                FROM xp_transactions
+                WHERE guild_id IS NOT NULL
+                GROUP BY guild_id, discord_id
+                """
+            )
+            for row in await tx_cur.fetchall():
+                tot = int(row["total_xp"] or 0)
+                await self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO guild_users (guild_id, discord_id, total_xp, level, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (int(row["guild_id"]), int(row["discord_id"]), tot, level_from_xp(tot), str(row["created_at"])),
+                )
         await self._conn.commit()
         cur = await self._conn.execute("SELECT guild_id, discord_id FROM welcomed_users")
         self._welcomed_cache = {(int(r["guild_id"]), int(r["discord_id"])) for r in await cur.fetchall()}
@@ -326,9 +358,16 @@ class XPDatabase:
                 """,
                 (discord_id, now_iso),
             )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO guild_users (guild_id, discord_id, total_xp, level, created_at)
+                VALUES (?, ?, 0, 1, ?)
+                """,
+                (guild_id, discord_id, now_iso),
+            )
             cur = await conn.execute(
-                "SELECT level FROM users WHERE discord_id = ?",
-                (discord_id,),
+                "SELECT level FROM guild_users WHERE guild_id = ? AND discord_id = ?",
+                (guild_id, discord_id),
             )
             row = await cur.fetchone()
             level = int(row["level"]) if row else 1
@@ -651,9 +690,16 @@ class XPDatabase:
                     """,
                     (discord_id, now_iso),
                 )
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO guild_users (guild_id, discord_id, total_xp, level, created_at)
+                    VALUES (?, ?, 0, 1, ?)
+                    """,
+                    (guild_id, discord_id, now_iso),
+                )
                 cur = await conn.execute(
-                    "SELECT total_xp, level FROM users WHERE discord_id = ?",
-                    (discord_id,),
+                    "SELECT total_xp, level FROM guild_users WHERE guild_id = ? AND discord_id = ?",
+                    (guild_id, discord_id),
                 )
                 row = await cur.fetchone()
                 old_xp = int(row["total_xp"])
@@ -662,8 +708,12 @@ class XPDatabase:
                 new_level = level_from_xp(new_xp)
 
                 await conn.execute(
-                    "UPDATE users SET total_xp = ?, level = ? WHERE discord_id = ?",
-                    (new_xp, new_level, discord_id),
+                    "UPDATE guild_users SET total_xp = ?, level = ? WHERE guild_id = ? AND discord_id = ?",
+                    (new_xp, new_level, guild_id, discord_id),
+                )
+                await conn.execute(
+                    "UPDATE users SET total_xp = total_xp + ?, level = ? WHERE discord_id = ?",
+                    (xp_amount, new_level, discord_id),
                 )
                 await conn.execute(
                     """
@@ -700,6 +750,7 @@ class XPDatabase:
         self,
         period: PeriodType,
         *,
+        guild_id: int = 0,
         limit: int = 10,
         now: datetime | None = None,
     ) -> list[LeaderboardEntry]:
@@ -710,33 +761,59 @@ class XPDatabase:
 
         async with self._lock:
             if period == "alltime":
-                cursor = await conn.execute(
-                    """
-                    SELECT discord_id, total_xp AS xp, total_xp, level
-                    FROM users
-                    WHERE total_xp > 0
-                    ORDER BY total_xp DESC, discord_id ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
+                if guild_id > 0:
+                    cursor = await conn.execute(
+                        """
+                        SELECT discord_id, total_xp AS xp, total_xp, level
+                        FROM guild_users
+                        WHERE guild_id = ? AND total_xp > 0
+                        ORDER BY total_xp DESC, discord_id ASC
+                        LIMIT ?
+                        """,
+                        (guild_id, limit),
+                    )
+                else:
+                    cursor = await conn.execute(
+                        """
+                        SELECT discord_id, total_xp AS xp, total_xp, level
+                        FROM users
+                        WHERE total_xp > 0
+                        ORDER BY total_xp DESC, discord_id ASC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    )
             else:
                 if period == "weekly":
                     start, end = get_week_bounds(today)
                 else:
                     start, end = get_month_bounds(today)
-                cursor = await conn.execute(
-                    """
-                    SELECT xt.discord_id, SUM(xt.xp_amount) AS xp, u.total_xp, u.level
-                    FROM xp_transactions xt
-                    JOIN users u ON u.discord_id = xt.discord_id
-                    WHERE xt.xp_date >= ? AND xt.xp_date <= ?
-                    GROUP BY xt.discord_id
-                    ORDER BY xp DESC, u.total_xp DESC, xt.discord_id ASC
-                    LIMIT ?
-                    """,
-                    (start.isoformat(), end.isoformat(), limit),
-                )
+                if guild_id > 0:
+                    cursor = await conn.execute(
+                        """
+                        SELECT xt.discord_id, SUM(xt.xp_amount) AS xp, gu.total_xp, gu.level
+                        FROM xp_transactions xt
+                        JOIN guild_users gu ON gu.guild_id = xt.guild_id AND gu.discord_id = xt.discord_id
+                        WHERE xt.guild_id = ? AND xt.xp_date >= ? AND xt.xp_date <= ?
+                        GROUP BY xt.discord_id
+                        ORDER BY xp DESC, gu.total_xp DESC, xt.discord_id ASC
+                        LIMIT ?
+                        """,
+                        (guild_id, start.isoformat(), end.isoformat(), limit),
+                    )
+                else:
+                    cursor = await conn.execute(
+                        """
+                        SELECT xt.discord_id, SUM(xt.xp_amount) AS xp, u.total_xp, u.level
+                        FROM xp_transactions xt
+                        JOIN users u ON u.discord_id = xt.discord_id
+                        WHERE xt.xp_date >= ? AND xt.xp_date <= ?
+                        GROUP BY xt.discord_id
+                        ORDER BY xp DESC, u.total_xp DESC, xt.discord_id ASC
+                        LIMIT ?
+                        """,
+                        (start.isoformat(), end.isoformat(), limit),
+                    )
             rows = await cursor.fetchall()
 
         entries: list[LeaderboardEntry] = []
@@ -785,6 +862,7 @@ class XPDatabase:
         self,
         discord_id: int,
         *,
+        guild_id: int = 0,
         now: datetime | None = None,
     ) -> UserProfile:
         """Return full XP, level, rank, period totals, positions, and claim stats."""
@@ -796,10 +874,16 @@ class XPDatabase:
         month_start, month_end = get_month_bounds(today)
 
         async with self._lock:
-            cur = await conn.execute(
-                "SELECT total_xp, level, created_at FROM users WHERE discord_id = ?",
-                (discord_id,),
-            )
+            if guild_id > 0:
+                cur = await conn.execute(
+                    "SELECT total_xp, level, created_at FROM guild_users WHERE guild_id = ? AND discord_id = ?",
+                    (guild_id, discord_id),
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT total_xp, level, created_at FROM users WHERE discord_id = ?",
+                    (discord_id,),
+                )
             user_row = await cur.fetchone()
             total_xp = int(user_row["total_xp"]) if user_row else 0
             level = int(user_row["level"]) if user_row else 1
@@ -822,43 +906,74 @@ class XPDatabase:
             )
             claimed_today = (await cur.fetchone()) is not None
 
-            cur = await conn.execute(
-                """
-                SELECT COALESCE(SUM(xp_amount), 0) AS xp
-                FROM xp_transactions
-                WHERE discord_id = ? AND xp_date >= ? AND xp_date <= ?
-                """,
-                (discord_id, week_start.isoformat(), week_end.isoformat()),
-            )
-            weekly_xp = int((await cur.fetchone())["xp"])
-
-            cur = await conn.execute(
-                """
-                SELECT COALESCE(SUM(xp_amount), 0) AS xp
-                FROM xp_transactions
-                WHERE discord_id = ? AND xp_date >= ? AND xp_date <= ?
-                """,
-                (discord_id, month_start.isoformat(), month_end.isoformat()),
-            )
-            monthly_xp = int((await cur.fetchone())["xp"])
-
-            # Positions
-            alltime_pos: int | None = None
-            if total_xp > 0:
+            if guild_id > 0:
                 cur = await conn.execute(
                     """
-                    SELECT COUNT(*) + 1 AS pos FROM users
-                    WHERE total_xp > ? OR (total_xp = ? AND discord_id < ?)
+                    SELECT COALESCE(SUM(xp_amount), 0) AS xp
+                    FROM xp_transactions
+                    WHERE guild_id = ? AND discord_id = ? AND xp_date >= ? AND xp_date <= ?
                     """,
-                    (total_xp, total_xp, discord_id),
+                    (guild_id, discord_id, week_start.isoformat(), week_end.isoformat()),
                 )
-                alltime_pos = int((await cur.fetchone())["pos"])
+                weekly_xp = int((await cur.fetchone())["xp"])
+
+                cur = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(xp_amount), 0) AS xp
+                    FROM xp_transactions
+                    WHERE guild_id = ? AND discord_id = ? AND xp_date >= ? AND xp_date <= ?
+                    """,
+                    (guild_id, discord_id, month_start.isoformat(), month_end.isoformat()),
+                )
+                monthly_xp = int((await cur.fetchone())["xp"])
+
+                alltime_pos: int | None = None
+                if total_xp > 0:
+                    cur = await conn.execute(
+                        """
+                        SELECT COUNT(*) + 1 AS pos FROM guild_users
+                        WHERE guild_id = ? AND (total_xp > ? OR (total_xp = ? AND discord_id < ?))
+                        """,
+                        (guild_id, total_xp, total_xp, discord_id),
+                    )
+                    alltime_pos = int((await cur.fetchone())["pos"])
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(xp_amount), 0) AS xp
+                    FROM xp_transactions
+                    WHERE discord_id = ? AND xp_date >= ? AND xp_date <= ?
+                    """,
+                    (discord_id, week_start.isoformat(), week_end.isoformat()),
+                )
+                weekly_xp = int((await cur.fetchone())["xp"])
+
+                cur = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(xp_amount), 0) AS xp
+                    FROM xp_transactions
+                    WHERE discord_id = ? AND xp_date >= ? AND xp_date <= ?
+                    """,
+                    (discord_id, month_start.isoformat(), month_end.isoformat()),
+                )
+                monthly_xp = int((await cur.fetchone())["xp"])
+
+                alltime_pos = None
+                if total_xp > 0:
+                    cur = await conn.execute(
+                        """
+                        SELECT COUNT(*) + 1 AS pos FROM users
+                        WHERE total_xp > ? OR (total_xp = ? AND discord_id < ?)
+                        """,
+                        (total_xp, total_xp, discord_id),
+                    )
+                    alltime_pos = int((await cur.fetchone())["pos"])
 
             weekly_pos = await self._compute_period_position(
-                conn, discord_id, weekly_xp, total_xp, week_start.isoformat(), week_end.isoformat()
+                conn, discord_id, weekly_xp, total_xp, week_start.isoformat(), week_end.isoformat(), guild_id=guild_id
             )
             monthly_pos = await self._compute_period_position(
-                conn, discord_id, monthly_xp, total_xp, month_start.isoformat(), month_end.isoformat()
+                conn, discord_id, monthly_xp, total_xp, month_start.isoformat(), month_end.isoformat(), guild_id=guild_id
             )
 
         rank_name, rank_emoji, rank_color = get_rank_info(level)
@@ -888,31 +1003,58 @@ class XPDatabase:
         user_total_xp: int,
         start_date: str,
         end_date: str,
+        *,
+        guild_id: int = 0,
     ) -> int | None:
         if user_period_xp <= 0:
             return None
-        cur = await conn.execute(
-            """
-            SELECT COUNT(*) + 1 AS pos FROM (
-                SELECT xt.discord_id, SUM(xt.xp_amount) AS pxp, u.total_xp AS txp
-                FROM xp_transactions xt
-                JOIN users u ON u.discord_id = xt.discord_id
-                WHERE xt.xp_date >= ? AND xt.xp_date <= ?
-                GROUP BY xt.discord_id
+        if guild_id > 0:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*) + 1 AS pos FROM (
+                    SELECT xt.discord_id, SUM(xt.xp_amount) AS pxp, gu.total_xp AS txp
+                    FROM xp_transactions xt
+                    JOIN guild_users gu ON gu.guild_id = xt.guild_id AND gu.discord_id = xt.discord_id
+                    WHERE xt.guild_id = ? AND xt.xp_date >= ? AND xt.xp_date <= ?
+                    GROUP BY xt.discord_id
+                )
+                WHERE pxp > ? OR (pxp = ? AND txp > ?) OR (pxp = ? AND txp = ? AND discord_id < ?)
+                """,
+                (
+                    guild_id,
+                    start_date,
+                    end_date,
+                    user_period_xp,
+                    user_period_xp,
+                    user_total_xp,
+                    user_period_xp,
+                    user_total_xp,
+                    discord_id,
+                ),
             )
-            WHERE pxp > ? OR (pxp = ? AND txp > ?) OR (pxp = ? AND txp = ? AND discord_id < ?)
-            """,
-            (
-                start_date,
-                end_date,
-                user_period_xp,
-                user_period_xp,
-                user_total_xp,
-                user_period_xp,
-                user_total_xp,
-                discord_id,
-            ),
-        )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*) + 1 AS pos FROM (
+                    SELECT xt.discord_id, SUM(xt.xp_amount) AS pxp, u.total_xp AS txp
+                    FROM xp_transactions xt
+                    JOIN users u ON u.discord_id = xt.discord_id
+                    WHERE xt.xp_date >= ? AND xt.xp_date <= ?
+                    GROUP BY xt.discord_id
+                )
+                WHERE pxp > ? OR (pxp = ? AND txp > ?) OR (pxp = ? AND txp = ? AND discord_id < ?)
+                """,
+                (
+                    start_date,
+                    end_date,
+                    user_period_xp,
+                    user_period_xp,
+                    user_total_xp,
+                    user_period_xp,
+                    user_total_xp,
+                    discord_id,
+                ),
+            )
         return int((await cur.fetchone())["pos"])
 
     async def get_leaderboard_message(self, guild_id: int) -> tuple[int, int] | None:
@@ -1006,7 +1148,7 @@ async def build_period_embed(
     bot: discord.Client | None,
 ) -> discord.Embed:
     """Build a clean Falcon-style Top 10 embed for a single leaderboard period."""
-    entries = await xp_db.get_leaderboard(period, limit=10)
+    entries = await xp_db.get_leaderboard(period, guild_id=guild.id if guild else 0, limit=10)
     today = ist_now().date()
 
     if period == "weekly":
@@ -1037,9 +1179,10 @@ async def build_overview_embed(
     bot: discord.Client | None,
 ) -> discord.Embed:
     """Build the clean Falcon-style live leaderboard embed (Weekly, Monthly & All-Time)."""
-    weekly = await xp_db.get_leaderboard("weekly", limit=10)
-    monthly = await xp_db.get_leaderboard("monthly", limit=10)
-    alltime = await xp_db.get_leaderboard("alltime", limit=10)
+    gid = guild.id if guild else 0
+    weekly = await xp_db.get_leaderboard("weekly", guild_id=gid, limit=10)
+    monthly = await xp_db.get_leaderboard("monthly", guild_id=gid, limit=10)
+    alltime = await xp_db.get_leaderboard("alltime", guild_id=gid, limit=10)
 
     today = ist_now().date()
     w_start, w_end = get_week_bounds(today)
