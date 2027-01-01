@@ -197,14 +197,15 @@ async def test_auto_message_trigger_dm_and_chat(tmp_path: Path) -> None:
     guild = SimpleNamespace(id=1, name="Test", voice_client=None, text_channels=[], me=None)
     author = SimpleNamespace(id=42, bot=False, guild=guild, display_name="Rudra", name="rudra", send=AsyncMock())
 
-    # Should not match "vip"
-    msg_vip = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="i am vip", reply=AsyncMock())
-    await tts_bot._handle_auto_messages(msg_vip)
-    assert msg_vip.reply.await_count == 0
-    assert author.send.await_count == 0
+    # Should not match "vip" or sentences containing "ip"
+    for non_exact in ("i am vip", "server ip?"):
+        msg_other = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content=non_exact, reply=AsyncMock())
+        await tts_bot._handle_auto_messages(msg_other)
+        assert msg_other.reply.await_count == 0
+        assert author.send.await_count == 0
 
-    # Should match "server ip?" and send both chat reply & DM
-    msg_ip = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="server ip?", reply=AsyncMock())
+    # Should match exact "IP" (case-insensitive) and send both chat reply & DM
+    msg_ip = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=99), author=author, webhook_id=None, content="IP", reply=AsyncMock())
     await tts_bot._handle_auto_messages(msg_ip)
     msg_ip.reply.assert_awaited_once_with("IP: play.nexasmp.fun", mention_author=False)
     author.send.assert_awaited_once_with("IP: play.nexasmp.fun")

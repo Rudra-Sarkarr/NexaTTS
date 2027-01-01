@@ -1217,8 +1217,9 @@ class GoogleTTSBot(commands.Bot):
         rules = self.xp_db.get_cached_auto_messages(message.guild.id)
         if not rules:
             return
+        normalized = " ".join(content.lower().split())
         for rule in rules:
-            if not re.search(rf"(?<!\w){re.escape(rule.trigger_text)}(?!\w)", content, re.IGNORECASE):
+            if normalized != rule.trigger_text:
                 continue
             if not self.xp_db.can_trigger_auto_message(message.guild.id, message.author.id, rule.trigger_text):
                 return
